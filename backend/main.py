@@ -62,6 +62,8 @@ GEMINI_RETRY_MAX_SECONDS = 2.0
 _PUBCHEM_LOCK = threading.Lock()
 _PUBCHEM_DISK_CACHE: OrderedDict[str, dict] = OrderedDict()
 _ALTERNATIVES_LOCK = threading.Lock()
+_SHAP_LOCK = threading.Lock()
+_FOOD_MOE_CACHE_LOCK = threading.Lock()
 _AI_RATE_LIMIT_LOCK = threading.Lock()
 _AI_REQUESTS_BY_CLIENT: OrderedDict[str, deque[float]] = OrderedDict()
 
@@ -281,7 +283,7 @@ async def lifespan(app):
         features = FEATURE_STRUCTURAL
     elif model_variant == "canonical":
         model = joblib.load(BASE_DIR / "xgb_pairwise.pkl")
-        explainer = joblib.load(BASE_DIR / "shap_explainer.pkl")
+        explainer = None
         features = list(joblib.load(BASE_DIR / "feature_names.pkl"))
         if features != FEATURE_ALL[:len(features)] or len(features) not in (28, len(FEATURE_ALL)):
             raise RuntimeError("Canonical feature names do not match the supported schema")
@@ -354,24 +356,8 @@ async def lifespan(app):
         food_map = {}
     app.state.food_map = food_map
 
-    if FOOD_MOE_CACHE_PATH.exists():
-        logger.info("Loading food MOE cache from disk...")
-        cache = joblib.load(FOOD_MOE_CACHE_PATH)
-        logger.info("Food MOE cache loaded: %d entries", len(cache))
-    else:
-        logger.info("Building food MOE cache — first run only, ~2-3 min")
-        cache = []
-        total = len(lookup)
-        for i, record in enumerate(lookup.values()):
-            m = compute_moe(record["smiles"])
-            if m is not None:
-                cache.append({"name": record["name"], "moe": m})
-            if (i + 1) % 10000 == 0:
-                logger.info("  %d / %d compounds processed", i + 1, total)
-        joblib.dump(cache, FOOD_MOE_CACHE_PATH)
-        logger.info("Food MOE cache built: %d entries", len(cache))
+    app.state.food_moe_cache = None
 
-    app.state.food_moe_cache = cache
     logger.info(
         "CYP lookups: %d drug substrates, %d food inhibitors",
         len(drug_subs), len(food_inh),
@@ -548,10 +534,19 @@ def validate_probabilities(probabilities):
         raise ValueError("Probabilities must sum to one")
 
 
+def get_explainer():
+    if app.state.explainer is None:
+        with _SHAP_LOCK:
+            if app.state.explainer is None:
+                logger.info("Loading SHAP explainer...")
+                app.state.explainer = joblib.load(
+                    BASE_DIR / "shap_explainer.pkl"
+                )
+    return app.state.explainer
 def explain_features(frame, predicted_class):
     classes = app.state.classes
     class_index = classes.index(predicted_class)
-    raw = app.state.explainer.shap_values(frame)
+    raw = get_explainer().shap_values(frame)
     count = len(app.state.features)
 
     if isinstance(raw, list):
@@ -600,7 +595,11 @@ def health():
         "ai_configured": bool(GEMINI_API_KEY),
         "class_labels": app.state.labels,
         "heuristic_score_enabled": bool(app.state.weights),
-        "food_moe_cache_size": len(app.state.food_moe_cache),
+        "food_moe_cache_size": (
+            len(app.state.food_moe_cache)
+            if app.state.food_moe_cache is not None else 0
+        ),
+        "food_moe_cache_loaded": app.state.food_moe_cache is not None,
         "cyp_drug_substrates": len(app.state.drug_cyp_subs),
         "cyp_food_inhibitors": len(app.state.food_cyp_inh),
         "n_features": len(app.state.features),
@@ -886,6 +885,31 @@ def predict_interaction(req: PairRequest):
     }
 
 
+def get_food_moe_cache():
+    if app.state.food_moe_cache is None:
+        with _FOOD_MOE_CACHE_LOCK:
+            if app.state.food_moe_cache is None:
+                if FOOD_MOE_CACHE_PATH.exists():
+                    logger.info("Loading food MOE cache from disk...")
+                    cache = joblib.load(FOOD_MOE_CACHE_PATH)
+                    logger.info("Food MOE cache loaded: %d entries", len(cache))
+                else:
+                    logger.info("Building food MOE cache ? first run only")
+                    cache = []
+                    lookup = app.state.food_lookup
+                    total = len(lookup)
+                    for i, record in enumerate(lookup.values()):
+                        moe = compute_moe(record["smiles"])
+                        if moe is not None:
+                            cache.append({"name": record["name"], "moe": moe})
+                        if (i + 1) % 10000 == 0:
+                            logger.info("  %d / %d compounds processed", i + 1, total)
+                    joblib.dump(cache, FOOD_MOE_CACHE_PATH)
+                    logger.info("Food MOE cache built: %d entries", len(cache))
+                app.state.food_moe_cache = cache
+    return app.state.food_moe_cache
+
+
 _alternatives_cache = OrderedDict()
 
 
@@ -903,7 +927,7 @@ def alternatives(req: AlternativesRequest):
     if drug_moe is None:
         raise HTTPException(422, "Could not compute drug descriptors")
 
-    cache = app.state.food_moe_cache
+    cache = get_food_moe_cache()
     sample_size = min(ALTERNATIVES_SAMPLE_SIZE, len(cache))
     sampled = random.Random(42).sample(cache, sample_size)
 
