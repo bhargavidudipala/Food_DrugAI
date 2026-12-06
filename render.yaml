@@ -2,11 +2,11 @@ services:
   - type: web
     name: food-drug-ai
     runtime: docker
-    branch: codex/workstation-release
+    branch: main
     dockerfilePath: ./Dockerfile.render
     dockerContext: .
     # Paid plan: deployment requires owner approval. 512 MB failed startup locally.
-    plan: standard
+    plan: free
     healthCheckPath: /api/health
     envVars:
       - key: MODEL_VARIANT
@@ -15,3 +15,5 @@ services:
         value: '{"0":"Negative interaction","1":"Positive interaction (non-CYP)","2":"Non-significant interaction"}'
       - key: CLASS_SEVERITY_WEIGHTS_JSON
         value: '{"0":90,"1":5,"2":35}'
+
+
